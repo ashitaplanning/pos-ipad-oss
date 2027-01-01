@@ -1,0 +1,18 @@
+version: 1
+
+project:
+  name: pos-ipad-oss
+  description: "Simple iPad POS (OSS / Offline-first / 2027-04 tax 1% ready)"
+
+setup:
+  - echo "Setting up pos-ipad-oss worktree..."
+
+context:
+  files:
+    - README.md
+    - docs/spec.md
+
+rules:
+  - "Do NOT hardcode tax rates (8% or 1%). Always resolve from tax_rates table by business_date."
+  - "Keep UI strictly 6:4 landscape split (Left: keypad + max 8 dept keys, Right: receipt + checkout)."
+  - "Cross-review is required: do not merge without a read-only check by another agent."
