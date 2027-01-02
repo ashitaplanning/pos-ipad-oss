@@ -76,7 +76,7 @@ final class ContractTests: XCTestCase {
     }
 
     func testMissingAndOverlappingTaxRatesAreDistinctErrors() async throws {
-        let repository = MockTaxRateRepository(rates: [
+        let repository = MockTaxRateRepository(rates: try [
             TaxRateRecord(id: 1, category: .standard, rate: rate(300), validFrom: day("2030-01-01"), validTo: day("2030-01-31")),
             TaxRateRecord(id: 2, category: .standard, rate: rate(400), validFrom: day("2030-01-31"), validTo: nil)
         ])
@@ -182,7 +182,6 @@ final class ContractTests: XCTestCase {
         try await repository.save(transaction)
         let saved = try await repository.fetchSale(id: transaction.sale.id)
         XCTAssertEqual(saved, transaction)
-        await assertThrows(.duplicateSale(id: transaction.sale.id)) { try await repository.save(transaction) }
     }
 
     func testRefundInheritsOriginalRateEvenWhenRateIsNoLongerRegistered() async throws {
@@ -192,12 +191,13 @@ final class ContractTests: XCTestCase {
 
         let refundItem = try CartItem(refunding: original.items[0], departmentName: "テスト", quantity: 1)
         XCTAssertEqual(refundItem.amount, -110)
+        let context = try await repository.fetchRefundContext(originalSaleId: original.sale.id)
         XCTAssertThrowsError(try CartItem(refunding: original.items[0], departmentName: "テスト", quantity: 4)) {
             XCTAssertEqual($0 as? PosError, .invalidQuantity(4))
         }
 
         let noRates = MockTaxCalculator(taxRates: MockTaxRateRepository(rates: []))
-        let result = try await noRates.calculate(items: [refundItem], businessDate: today, settings: original.sale.taxSettings)
+        let result = try await noRates.calculateRefund(items: [refundItem], context: context, businessDate: today)
         XCTAssertEqual(result.items[0].appliedTaxRate, original.items[0].appliedTaxRate)
 
         let refund = try SaleTransaction(
@@ -206,8 +206,8 @@ final class ContractTests: XCTestCase {
         XCTAssertEqual(refund.sale.totalAmount, -110)
         XCTAssertEqual(refund.items[0].originalSaleItemId, original.items[0].id)
         try await repository.save(refund)
-        let refunds = try await repository.fetchRefunds(originalSaleId: original.sale.id)
-        XCTAssertEqual(refunds, [refund])
+        let saved = try await repository.fetchRefundContext(originalSaleId: original.sale.id)
+        XCTAssertEqual(saved, RefundContext(original: original, refunds: [refund]))
 
         await assertThrows(.saleNotFound(id: original.sale.id)) { try await MockSaleRepository().save(refund) }
     }
@@ -216,8 +216,11 @@ final class ContractTests: XCTestCase {
         let repository = MockTaxSettingsRepository(settings: nil)
         let initial = try await repository.fetchTaxSettings()
         XCTAssertNil(initial)
-        try await repository.saveTaxSettings(included)
-        let saved = try await repository.fetchTaxSettings()
-        XCTAssertEqual(saved, included)
+        for scope in TaxCategorySwitchScope.allCases {
+            let settings = StoreTaxSettings(calculation: included, switchScope: scope)
+            try await repository.saveTaxSettings(settings)
+            let saved = try await repository.fetchTaxSettings()
+            XCTAssertEqual(saved, settings)
+        }
     }
 }

@@ -7,11 +7,11 @@ enum DevelopmentFixtures {
     /// 【開発・テスト専用の架空の税率】実際の消費税率ではない。
     /// 取り違えに気づけるよう、実在しない 20% と 5% にしている。
     /// 実運用の初期値や `tax_rates` の投入データに使わないこと。
-    static let fictionalTaxRates: [TaxRateRecord] = [
-        TaxRateRecord(id: 1, category: .standard, rate: try! TaxRate(basisPoints: 2_000),
-                      validFrom: try! BusinessDate("2000-01-01"), validTo: nil),
-        TaxRateRecord(id: 2, category: .reduced, rate: try! TaxRate(basisPoints: 500),
-                      validFrom: try! BusinessDate("2000-01-01"), validTo: nil)
+    static let fictionalTaxRates: [TaxRateRecord] = try! [
+        TaxRateRecord(id: 1, category: .standard, rate: TaxRate(basisPoints: 2_000),
+                      validFrom: BusinessDate("2000-01-01"), validTo: nil),
+        TaxRateRecord(id: 2, category: .reduced, rate: TaxRate(basisPoints: 500),
+                      validFrom: BusinessDate("2000-01-01"), validTo: nil)
     ]
 
     static let departments: [Department] = [
@@ -46,22 +46,22 @@ struct MockTaxRateRepository: TaxRateRepository {
 }
 
 actor MockTaxSettingsRepository: TaxSettingsRepository {
-    private var settings: TaxCalculationSettings?
+    private var settings: StoreTaxSettings?
 
-    /// 初期値は未決定なので、使う側が必ず指定する。nil は未設定の状態。
-    init(settings: TaxCalculationSettings?) {
+    /// 既定値はないので、使う側が必ず指定する。nil は初期設定が済んでいない状態。
+    init(settings: StoreTaxSettings?) {
         self.settings = settings
     }
 
-    func fetchTaxSettings() async throws -> TaxCalculationSettings? { settings }
+    func fetchTaxSettings() async throws -> StoreTaxSettings? { settings }
 
-    func saveTaxSettings(_ settings: TaxCalculationSettings) async throws {
+    func saveTaxSettings(_ settings: StoreTaxSettings) async throws {
         self.settings = settings
     }
 }
 
 /// UI 開発用の簡易計算。本番の `TaxCalculating` の代わりや正解データには使わない。
-/// 返品は絶対値を端数処理して符号を戻す（仮の動作。正式な方法は未決定）。
+/// 税率を掛けた途中の値が Int を超えると、総額が Int に収まる場合でも `amountOverflow` にする。
 struct MockTaxCalculator: TaxCalculating {
     var taxRates: any TaxRateRepository = MockTaxRateRepository()
 
@@ -71,6 +71,9 @@ struct MockTaxCalculator: TaxCalculating {
         settings: TaxCalculationSettings
     ) async throws -> TaxCalculationResult {
         guard !items.isEmpty else { throw PosError.emptyCart }
+        guard items.allSatisfy({ $0.originalSaleItemId == nil }) else {
+            throw PosError.refundMismatch(.originalSale)
+        }
 
         var taxedItems: [TaxedCartItem] = []
         for item in items {
@@ -83,15 +86,53 @@ struct MockTaxCalculator: TaxCalculating {
             taxedItems.append(TaxedCartItem(item: item, appliedTaxRate: rate))
         }
 
+        return try makeResult(taxedItems, businessDate: businessDate, settings: settings) { rate, entered in
+            try taxAmount(entered: entered, rate: rate, settings: settings)
+        }
+    }
+
+    /// 返品の税額 = 残っている税額 − 返品後に残る分の税額。
+    /// 全部返品すると残りが0になり、元の税額とちょうど打ち消し合う。
+    /// 分割返品に対応するかは未決定で、その場合の端数の調整は仮の動作。
+    func calculateRefund(
+        items: [CartItem],
+        context: RefundContext,
+        businessDate: BusinessDate
+    ) async throws -> TaxCalculationResult {
+        guard !items.isEmpty else { throw PosError.emptyCart }
+        let settings = context.original.sale.taxSettings
+        let taxedItems = try items.map { item in
+            guard let rate = item.inheritedTaxRate else { throw PosError.refundMismatch(.item) }
+            return TaxedCartItem(item: item, appliedTaxRate: rate)
+        }
+        try context.validate(refundItems: taxedItems.map {
+            $0.item.makeSaleItem(saleId: context.original.sale.id, appliedTaxRate: $0.appliedTaxRate)
+        })
+
+        return try makeResult(taxedItems, businessDate: businessDate, settings: settings) { rate, entered in
+            let remaining = try context.remaining(at: rate)
+            let taxLeft = try taxAmount(
+                entered: Yen.sum([remaining.enteredAmount, entered]), rate: rate, settings: settings
+            )
+            return min(taxLeft, remaining.taxAmount) - remaining.taxAmount
+        }
+    }
+
+    private func makeResult(
+        _ taxedItems: [TaxedCartItem],
+        businessDate: BusinessDate,
+        settings: TaxCalculationSettings,
+        tax: (TaxRate, Int) throws -> Int
+    ) throws -> TaxCalculationResult {
         let summaries = try Dictionary(grouping: taxedItems, by: \.appliedTaxRate)
             .sorted { $0.key > $1.key }
             .map { rate, group in
                 let entered = try Yen.sum(group.map(\.item.amount))
-                let tax = try taxAmount(entered: entered, rate: rate, settings: settings)
+                let taxAmount = try tax(rate, entered)
                 return TaxSummary(
                     taxRate: rate,
-                    taxableAmount: settings.priceEntryMode == .taxIncluded ? entered - tax : entered,
-                    taxAmount: tax
+                    taxableAmount: settings.priceEntryMode == .taxIncluded ? entered - taxAmount : entered,
+                    taxAmount: taxAmount
                 )
             }
 
@@ -138,12 +179,16 @@ actor MockSaleRepository: SaleRepository {
     func save(_ transaction: SaleTransaction) async throws {
         try transaction.validate()
         if let saveError { throw saveError }
-        let ids = transactions.map(\.sale.id)
-        guard !ids.contains(transaction.sale.id) else {
-            throw PosError.duplicateSale(id: transaction.sale.id)
+        if let saved = transactions.first(where: { $0.sale.id == transaction.sale.id }) {
+            guard saved == transaction else { throw PosError.duplicateSale(id: transaction.sale.id) }
+            return
         }
-        if let originalId = transaction.sale.originalSaleId, !ids.contains(originalId) {
-            throw PosError.saleNotFound(id: originalId)
+        let usedIds = Set(transactions.flatMap { $0.items.map(\.id) + $0.taxSummaries.map(\.id) })
+        if let id = (transaction.items.map(\.id) + transaction.taxSummaries.map(\.id)).first(where: usedIds.contains) {
+            throw PosError.duplicateRecord(id: id)
+        }
+        if let originalSaleId = transaction.sale.originalSaleId {
+            try transaction.validateRefund(in: refundContext(originalSaleId: originalSaleId))
         }
         transactions.append(transaction)
     }
@@ -152,10 +197,24 @@ actor MockSaleRepository: SaleRepository {
         transactions.first { $0.sale.id == id }
     }
 
-    func fetchRefunds(originalSaleId: UUID) async throws -> [SaleTransaction] {
-        transactions
+    func fetchSales(on businessDate: BusinessDate) async throws -> [SaleRecord] {
+        transactions.map(\.sale)
+            .filter { $0.businessDate == businessDate }
+            .sorted { ($1.createdAt, $0.id.uuidString) < ($0.createdAt, $1.id.uuidString) }
+    }
+
+    func fetchRefundContext(originalSaleId: UUID) async throws -> RefundContext {
+        try refundContext(originalSaleId: originalSaleId)
+    }
+
+    private func refundContext(originalSaleId: UUID) throws -> RefundContext {
+        guard let original = transactions.first(where: { $0.sale.id == originalSaleId }) else {
+            throw PosError.saleNotFound(id: originalSaleId)
+        }
+        let refunds = transactions
             .filter { $0.sale.originalSaleId == originalSaleId }
-            .sorted { $0.sale.createdAt < $1.sale.createdAt }
+            .sorted { ($0.sale.createdAt, $0.sale.id.uuidString) < ($1.sale.createdAt, $1.sale.id.uuidString) }
+        return RefundContext(original: original, refunds: refunds)
     }
 }
 #endif

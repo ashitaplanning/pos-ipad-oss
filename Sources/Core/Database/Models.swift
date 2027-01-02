@@ -51,12 +51,19 @@ struct BusinessDate: Hashable, Comparable, Codable, Sendable, CustomStringConver
     /// "yyyy-MM-dd"。DB にもこの文字列で保存する。
     let rawValue: String
 
+    /// 端末の暦やタイムゾーンの設定に左右されないよう、文字列の検査にも使う。
+    private static let japanCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        return calendar
+    }()
+
     init(_ rawValue: String) throws {
         let parts = rawValue.split(separator: "-", omittingEmptySubsequences: false)
         guard parts.map(\.utf8.count) == [4, 2, 2],
               parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
               let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
-              DateComponents(calendar: Calendar(identifier: .gregorian), year: year, month: month, day: day).isValidDate
+              DateComponents(year: year, month: month, day: day).isValidDate(in: Self.japanCalendar)
         else {
             throw PosError.invalidBusinessDate(rawValue)
         }
@@ -65,9 +72,7 @@ struct BusinessDate: Hashable, Comparable, Codable, Sendable, CustomStringConver
 
     /// その時刻の日本時間の暦日。日本時間の0時で切り替わる。
     init(japanDateOf date: Date) {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Asia/Tokyo")!
-        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        let parts = Self.japanCalendar.dateComponents([.year, .month, .day], from: date)
         rawValue = String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
     }
 
@@ -87,13 +92,56 @@ struct BusinessDate: Hashable, Comparable, Codable, Sendable, CustomStringConver
     }
 }
 
-/// `validFrom` と `validTo` は両端を含む。`validTo` が nil なら終了日なし。
+/// 売上の確定時刻。1970-01-01T00:00:00Z からのミリ秒の整数で持ち、DB にも整数で保存する。
+/// ミリ秒未満は切り捨てる。四捨五入すると 23:59:59.9996 が翌日になるため。
+struct SaleTimestamp: Hashable, Comparable, Codable, Sendable {
+    let epochMilliseconds: Int
+
+    init(epochMilliseconds: Int) {
+        self.epochMilliseconds = epochMilliseconds
+    }
+
+    init(_ date: Date) {
+        epochMilliseconds = Int((date.timeIntervalSince1970 * 1_000).rounded(.down))
+    }
+
+    var date: Date { Date(timeIntervalSince1970: Double(epochMilliseconds) / 1_000) }
+    var businessDate: BusinessDate { BusinessDate(japanDateOf: date) }
+
+    static func < (lhs: SaleTimestamp, rhs: SaleTimestamp) -> Bool {
+        lhs.epochMilliseconds < rhs.epochMilliseconds
+    }
+}
+
+/// `validFrom` と `validTo` は両端を含む。`validTo` が nil なら終了日なし。開始と終了の逆転はエラー。
 struct TaxRateRecord: Identifiable, Codable, Equatable, Sendable {
     let id: Int
     let category: TaxCategory
     let rate: TaxRate
     let validFrom: BusinessDate
     let validTo: BusinessDate?
+
+    init(id: Int, category: TaxCategory, rate: TaxRate, validFrom: BusinessDate, validTo: BusinessDate?) throws {
+        if let validTo, validTo < validFrom {
+            throw PosError.invalidTaxRatePeriod(from: validFrom, to: validTo)
+        }
+        self.id = id
+        self.category = category
+        self.rate = rate
+        self.validFrom = validFrom
+        self.validTo = validTo
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            id: values.decode(Int.self, forKey: .id),
+            category: values.decode(TaxCategory.self, forKey: .category),
+            rate: values.decode(TaxRate.self, forKey: .rate),
+            validFrom: values.decode(BusinessDate.self, forKey: .validFrom),
+            validTo: values.decodeIfPresent(BusinessDate.self, forKey: .validTo)
+        )
+    }
 
     func isValid(on businessDate: BusinessDate) -> Bool {
         validFrom <= businessDate && validTo.map { businessDate <= $0 } ?? true
@@ -120,17 +168,29 @@ enum PriceEntryMode: String, Codable, CaseIterable, Sendable {
     case taxExcluded = "TAX_EXCLUDED"
 }
 
-/// 税額の1円未満の処理。返品（負数）の扱いは docs/spec.md 3.4 で未決定。
+/// 税額の1円未満の処理。返品は販売時とちょうど打ち消し合うように計算する（docs/spec.md 3.2）。
 enum TaxRounding: String, Codable, CaseIterable, Sendable {
     case down = "DOWN"
     case halfUp = "HALF_UP"
     case up = "UP"
 }
 
-/// 会計1件の税計算に使う設定。初期値は未決定なので、既定値は意図して持たせない。
+/// 会計1件の税計算に使う設定。売上と一緒に保存し、その返品にも使う。
 struct TaxCalculationSettings: Codable, Equatable, Sendable {
     let priceEntryMode: PriceEntryMode
     let rounding: TaxRounding
+}
+
+/// 食品と標準の税率切替の単位。
+enum TaxCategorySwitchScope: String, Codable, CaseIterable, Sendable {
+    case item = "ITEM"
+    case wholeSale = "WHOLE_SALE"
+}
+
+/// 店舗全体の税の設定。初回起動時に3つとも選んでもらう。既定値は持たない（2027-01-03 川松さん決定）。
+struct StoreTaxSettings: Codable, Equatable, Sendable {
+    let calculation: TaxCalculationSettings
+    let switchScope: TaxCategorySwitchScope
 }
 
 // MARK: - 部門・カート
@@ -142,7 +202,7 @@ struct Department: Identifiable, Codable, Equatable, Sendable {
     let sortOrder: Int
 }
 
-/// カートの明細。不正な数量と、金額の桁あふれは作成時にエラーになる。
+/// カートの明細。不正な数量、金額の桁あふれ、税率の継承の誤りは作成時にエラーになる。
 struct CartItem: Identifiable, Equatable, Sendable {
     let id: UUID
     let departmentId: Int
@@ -152,9 +212,9 @@ struct CartItem: Identifiable, Equatable, Sendable {
     /// 販売は正、返品は負。0は不可。
     let quantity: Int
     var taxCategory: TaxCategory
-    /// 返品時に元売上から引き継ぐ税率。nil なら税区分と営業日から決める。
+    /// 返品時に元売上から引き継ぐ税率。販売（正の数量）には指定できず、販売の税率は必ず検索する。
     let inheritedTaxRate: TaxRate?
-    /// 返品元の明細。
+    /// 返品元の明細。指定するときは `inheritedTaxRate` も必須。
     let originalSaleItemId: UUID?
 
     /// 単価 × 数量。返品では負になる。
@@ -171,6 +231,12 @@ struct CartItem: Identifiable, Equatable, Sendable {
         originalSaleItemId: UUID? = nil
     ) throws {
         self.amount = try Yen.lineAmount(unitPrice: unitPrice, quantity: quantity)
+        guard quantity < 0 || (inheritedTaxRate == nil && originalSaleItemId == nil) else {
+            throw PosError.inheritedTaxRateNotAllowed
+        }
+        guard originalSaleItemId == nil || inheritedTaxRate != nil else {
+            throw PosError.inheritedTaxRateMissing
+        }
         self.id = id
         self.departmentId = departmentId
         self.departmentName = departmentName
@@ -243,12 +309,13 @@ struct SaleRecord: Identifiable, Codable, Equatable, Sendable {
     let businessDate: BusinessDate
     /// 返品の元売上。
     let originalSaleId: UUID?
-    /// 税込の総額。返品では負になる。
+    /// 税込の総額。販売は0以上、返品は0以下。
     let totalAmount: Int
     let paymentMethod: PaymentMethod
     /// この会計で使った税計算の設定。返品も同じ設定で計算する。
     let taxSettings: TaxCalculationSettings
-    let createdAt: Date
+    /// 会計を確定した時刻。日本の暦日が `businessDate` と一致する。
+    let createdAt: SaleTimestamp
 }
 
 struct SaleItemRecord: Identifiable, Codable, Equatable, Sendable {
@@ -269,8 +336,9 @@ struct SaleTaxSummaryRecord: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     let saleId: UUID
     let taxRate: TaxRate
-    /// 税抜の対象額（税込入力でも税抜に直した額）。返品では負になる。
+    /// 税抜の対象額（税込入力でも税抜に直した額）。販売は0以上、返品は0以下。
     let taxableAmount: Int
+    /// 販売は0以上、返品は0以下。
     let taxAmount: Int
 }
 
