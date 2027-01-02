@@ -6,6 +6,14 @@ project:
 
 setup:
   - echo "Setting up pos-ipad-oss worktree..."
+  - xcodegen generate
+
+# Orca 1.4.329 が worktree 作成時に実行するのは scripts.setup（文字列）だけで、
+# 上の setup リストは読まれない。手順を変えるときは両方をそろえる。
+scripts:
+  setup: |
+    echo "Setting up pos-ipad-oss worktree..."
+    xcodegen generate
 
 context:
   files:
