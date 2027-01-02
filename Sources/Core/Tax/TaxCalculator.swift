@@ -3,15 +3,15 @@ import Foundation
 struct TaxCalculator {
     func resolveTaxRate(
         category: TaxCategory,
-        businessDate: String,
+        businessDate: BusinessDate,
         rates: [TaxRateRecord]
-    ) -> Double {
+    ) -> TaxRate? {
         let matched = rates.first { rate in
             rate.category == category &&
             rate.validFrom <= businessDate &&
             (rate.validTo == nil || businessDate <= rate.validTo!)
         }
-        return matched?.ratePercent ?? 0.0
+        return matched?.rate
     }
 
     func calculateTaxSummary(taxableAmount: Int, taxRatePercent: Double) -> Int {
