@@ -5,6 +5,10 @@
 ## User settings
 xcuserdata/
 
+## XcodeGen の生成物（正は project.yml。`xcodegen generate` で再生成する）
+*.xcodeproj/
+*.xcworkspace/
+
 ## Obj-C/Swift specific
 *.hmap
 
