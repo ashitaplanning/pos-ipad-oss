@@ -3,17 +3,14 @@ import Foundation
 struct TaxCalculator {
     func resolveTaxRate(
         category: TaxCategory,
-        businessDate: String,
+        businessDate: BusinessDate,
         rates: [TaxRateRecord]
-    ) -> Double {
-        let matched = rates.first { rate in
-            rate.category == category &&
-            rate.validFrom <= businessDate &&
-            (rate.validTo == nil || businessDate <= rate.validTo!)
-        }
-        return matched?.ratePercent ?? 0.0
+    ) throws -> TaxRate {
+        try rates.resolveTaxRate(for: category, on: businessDate)
     }
 
+    /// 旧API。Double と floor を使い、税込入力・端数処理の設定・返品に対応していない。
+    /// 新しいコードからは使わず、`TaxCalculating` の実装で置き換える。
     func calculateTaxSummary(taxableAmount: Int, taxRatePercent: Double) -> Int {
         Int(floor(Double(taxableAmount) * taxRatePercent / 100.0))
     }
